@@ -16,7 +16,7 @@ on:
       abi:
         description: 'Target device type'
         required: true
-        default: 'arm64-v8a'
+        default: 'arm64-v8a (modern phones/boxes — recommended)'
         type: choice
         options:
           - arm64-v8a (modern phones/boxes — recommended)
@@ -25,11 +25,11 @@ on:
       app_name:
         description: 'App display name (shown on launcher)'
         required: true
-        default: 'Kodi'
+        default: 'AJs Blockbuster'
       package_id:
         description: 'Android package ID (change to install alongside official Kodi)'
         required: true
-        default: 'org.xbmc.kodi'
+        default: 'org.xbmc.blockbuster'
       apk_filename:
         description: 'APK file name (without .apk — leave blank to auto-generate)'
         required: false
@@ -45,7 +45,7 @@ on:
       create_release:
         description: 'Publish as a GitHub Release when done?'
         required: true
-        default: 'true'
+        default: 'false'
         type: choice
         options:
           - 'true'
@@ -73,7 +73,7 @@ jobs:
 
       - name: Workflow revision marker
         run: |
-          echo "WORKFLOW_REV=2026-05-04-keystore-failsafe-v2"
+          echo "WORKFLOW_REV=blockbuster-packaging-fix-v4"
 
       - name: Diagnostic preflight
         if: github.event.inputs.debug_mode == 'true'
@@ -267,21 +267,36 @@ jobs:
           fi
           grep -n "CopyUserDataIfNeeded\|Util.h" "$PLATFORM_CPP" || true
 
-      - name: Apply custom app name
-        if: github.event.inputs.app_name != 'Kodi'
+      - name: Apply Android branding and package ID
+        env:
+          APP: ${{ inputs.app_name }}
+          PKG: ${{ inputs.package_id }}
         run: |
-          APP="${{ github.event.inputs.app_name }}"
-          echo "🎨 Renaming app to: $APP"
-          find ~/kodi/tools/android/packaging -type f -name "*.xml" -o -name "*.gradle" | \
-            xargs sed -i "s|>Kodi<|>$APP<|g; s|\"Kodi\"|\"$APP\"|g" 2>/dev/null || true
-
-      - name: Apply custom package ID
-        if: github.event.inputs.package_id != 'org.xbmc.kodi'
-        run: |
-          PKG="${{ github.event.inputs.package_id }}"
-          echo "📦 Setting package ID: $PKG"
-          find ~/kodi/tools/android/packaging -type f | \
-            xargs sed -i "s|org\.xbmc\.kodi|$PKG|g" 2>/dev/null || true
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import os, re
+          from pathlib import Path
+          from xml.sax.saxutils import escape
+          root = Path.home() / 'kodi'
+          app, pkg = os.environ['APP'], os.environ['PKG']
+          if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+', pkg):
+              raise SystemExit('Invalid Android package ID')
+          if not re.fullmatch(r'[A-Za-z0-9 _.-]+', app):
+              raise SystemExit('Use letters, numbers, spaces, dots or hyphens for app name')
+          version = root / 'version.txt'
+          data, count = re.subn(r'^APP_PACKAGE[ \t]+[^\r\n]+', 'APP_PACKAGE ' + pkg, version.read_text(), flags=re.M)
+          if count != 1:
+              raise SystemExit('APP_PACKAGE not found exactly once')
+          version.write_text(data)
+          # Preserve APP_NAME Kodi: native library and asset paths depend on it.
+          manifest = root / 'tools/android/packaging/xbmc/AndroidManifest.xml.in'
+          data, count = re.subn(r'android:label="@string/app_name"', 'android:label="' + escape(app) + '"', manifest.read_text())
+          if count < 1:
+              raise SystemExit('Expected Android application label not found')
+          manifest.write_text(data)
+          print('Android display name:', app)
+          print('Android package ID:', pkg)
+          PYCODE
 
       - name: Apply custom icon
         run: |
@@ -772,20 +787,30 @@ jobs:
           ls "$BUILD_DIR"
 
       - name: Create signing keystore
+        env:
+          SIGNING_KEY_B64: ${{ secrets.BLOCKBUSTER_KEYSTORE_B64 }}
         run: |
           set -euo pipefail
           mkdir -p ~/.android
 
-          # Keystore used by our final apksigner step
-          keytool -genkey -v \
-            -keystore ~/.android/kodi.keystore \
-            -alias kodi \
-            -keyalg RSA -keysize 2048 \
-            -validity 10000 \
-            -storepass android \
-            -keypass android \
-            -dname "CN=Kodi Build, OU=CI, O=GitHub Actions, L=Cloud, ST=Cloud, C=US" \
-            > /dev/null 2>&1
+          # Optional persistent signing key. Never commit the private key.
+          if [ -n "$SIGNING_KEY_B64" ]; then
+            printf '%s' "$SIGNING_KEY_B64" | base64 --decode > ~/.android/kodi.keystore
+            keytool -list -keystore ~/.android/kodi.keystore -storepass android -alias kodi >/dev/null
+          else
+            echo '::warning::Temporary signing key: future builds cannot update this installation unless the same key is reused.'
+            # Keystore used by our final apksigner step
+            keytool -genkey -v \
+              -keystore ~/.android/kodi.keystore \
+              -alias kodi \
+              -keyalg RSA -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Kodi Build, OU=CI, O=GitHub Actions, L=Cloud, ST=Cloud, C=US" \
+              > /dev/null 2>&1
+
+          fi
 
           # Kodi/Gradle packaging validateSigningRelease expects this exact file path
           # and debug alias in some branches/configs.
@@ -988,8 +1013,9 @@ jobs:
             if [ "$NEEDS_REPACK" = "true" ]; then
               echo "🔄 Re-running gradle to include injected custom config..."
               cd "$PACKAGING_DIR"
-              ANDROID_HOME="$ANDROID_SDK_ROOT" ./gradlew assembleRelease 2>&1 | tee -a ~/apk-package.log || \
-              ANDROID_HOME="$ANDROID_SDK_ROOT" ./gradlew assembleDebug 2>&1 | tee -a ~/apk-package.log || true
+              # Use Kodi's packaging Makefile to restore its signing environment.
+              # The package target does not run apk-clean/sharedapk, so injected assets remain.
+              make -C "$PACKAGING_DIR" package 2>&1 | tee -a ~/apk-package.log
             fi
           else
             echo "⚠️ Packaging assets dir not found at $ASSETS_DIR"
@@ -1001,35 +1027,44 @@ jobs:
 
       - name: Locate built APK
         id: locate
+        env:
+          EXPECTED_PACKAGE: ${{ inputs.package_id }}
+          EXPECTED_LABEL: ${{ inputs.app_name }}
+          EXPECTED_ABI: ${{ steps.abi.outputs.value }}
         run: |
-          echo "🔍 Locating final APK..."
-          APK=$(find ~ -name "*.apk" 2>/dev/null \
-            | grep -v ".gradle" \
-            | grep -v "/tmp/" \
-            | grep -v "aligned" \
-            | head -1)
+          set -euo pipefail
+          AAPT="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          APK=""
+          while IFS= read -r -d '' candidate; do
+            info=$("$AAPT" dump badging "$candidate" 2>/dev/null) || continue
+            if grep -Fq "package: name='$EXPECTED_PACKAGE'" <<< "$info" &&
+               grep -Fxq "application-label:'$EXPECTED_LABEL'" <<< "$info" &&
+               grep -E '^native-code:' <<< "$info" | grep -Fq "'$EXPECTED_ABI'"; then
+              if [ -z "$APK" ] || [ "$candidate" -nt "$APK" ]; then
+                APK="$candidate"
+              fi
+            fi
+          done < <(find "$HOME/kodi-build" "$HOME/kodi" -type f -name '*release*.apk' -print0)
           if [ -z "$APK" ]; then
-            echo "❌ No APK found. Logs:"
-            tail -80 ~/apk-package.log 2>/dev/null || true
-            echo "--- Build dir contents ---"
-            ls -la $HOME/kodi-build/ 2>/dev/null || true
-            echo "--- Packaging dir contents ---"
-            ls -la $HOME/kodi/tools/android/packaging/ 2>/dev/null || true
+            echo 'No release APK with the requested package, label and ABI was found.'
             exit 1
           fi
-          echo "✅ Found APK: $APK"
-          echo "apk_path=$APK" >> $GITHUB_OUTPUT
+          echo "Selected: $APK"
+          "$AAPT" dump badging "$APK"
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
 
       - name: Sign and zipalign APK
         id: sign
+        env:
+          APP: ${{ inputs.app_name }}
+          CUSTOM: ${{ inputs.apk_filename }}
         run: |
+          set -euo pipefail
           APK="${{ steps.locate.outputs.apk_path }}"
           [ -z "$APK" ] && echo "❌ No APK path from locate step!" && exit 1
 
-          APP="${{ github.event.inputs.app_name }}"
           BRANCH="${{ github.event.inputs.branch }}"
           ABI="${{ steps.abi.outputs.value }}"
-          CUSTOM="${{ github.event.inputs.apk_filename }}"
 
           # Use custom filename if provided, otherwise auto-generate from app name
           if [ -n "$CUSTOM" ]; then
@@ -1040,11 +1075,12 @@ jobs:
             SAFE_NAME="${SAFE_NAME}-${BRANCH}-${ABI}"
           fi
 
+          [[ "$SAFE_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid APK filename"; exit 1; }
           OUT_NAME="${SAFE_NAME}.apk"
           OUT="/tmp/$OUT_NAME"
           ALIGNED="/tmp/aligned.apk"
 
-          $ANDROID_HOME/build-tools/34.0.0/zipalign -v 4 "$APK" "$ALIGNED"
+          $ANDROID_HOME/build-tools/34.0.0/zipalign -f -v 4 "$APK" "$ALIGNED"
           $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
             --ks ~/.android/kodi.keystore \
             --ks-key-alias kodi \
@@ -1053,6 +1089,8 @@ jobs:
             --out "$OUT" \
             "$ALIGNED"
 
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$OUT"
+          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -c 4 "$OUT"
           SIZE=$(du -sh "$OUT" | cut -f1)
           echo "✅ Signed APK: $OUT_NAME ($SIZE)"
           echo "apk_path=$OUT"      >> $GITHUB_OUTPUT
@@ -1061,7 +1099,7 @@ jobs:
       - name: Upload APK as artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.sign.outputs.apk_name }}
+          name: ${{ steps.sign.outputs.apk_name }}-bundle
           path: ${{ steps.sign.outputs.apk_path }}
           retention-days: 30
 
