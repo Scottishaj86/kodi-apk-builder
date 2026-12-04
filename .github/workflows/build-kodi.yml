@@ -73,7 +73,7 @@ jobs:
 
       - name: Workflow revision marker
         run: |
-          echo "WORKFLOW_REV=blockbuster-packaging-fix-v4"
+          echo "WORKFLOW_REV=blockbuster-packaging-fix-v5"
 
       - name: Diagnostic preflight
         if: github.event.inputs.debug_mode == 'true'
@@ -786,6 +786,33 @@ jobs:
           echo "✅ CMake build files generated in $BUILD_DIR"
           ls "$BUILD_DIR"
 
+      - name: Validate Android packaging environment
+        run: |
+          set -euo pipefail
+          BUILD_DIR="$HOME/kodi-build"
+          CONFIG="$HOME/kodi/tools/depends/Makefile.include"
+          PACKAGING="$BUILD_DIR/tools/android/packaging/Makefile"
+          test -s "$CONFIG"
+          test -s "$PACKAGING"
+          # Preserve the generated CMake stub; load configured Android variables
+          # before it so the stub's target expands with the correct prefix.
+          STUB="$BUILD_DIR/tools/depends/Makefile.include"
+          test -f "$STUB"
+          cp "$STUB" "$STUB.cmake-original"
+          { printf 'include %s\n' "$CONFIG"; cat "$STUB.cmake-original"; } > "$STUB"
+          cat > /tmp/kodi-packaging-check.mk <<'MAKECHECK'
+          include $(CONFIG)
+          .PHONY: check
+          check:
+          	@test -n "$(PREFIX)" && test -d "$(PREFIX)/lib"
+          	@test -n "$(CPU)" && test -n "$(HOST)" && test -n "$(TOOLCHAIN)"
+          	@test -n "$(SDKROOT)" && test -d "$(SDKROOT)"
+          	@test -n "$(STRIP)" && test -x "$(STRIP)"
+          	@echo "Android packaging: PREFIX=$(PREFIX) CPU=$(CPU) HOST=$(HOST)"
+          MAKECHECK
+          make -f /tmp/kodi-packaging-check.mk CONFIG="$CONFIG" check
+          find "$HOME/kodi-depends/${{ steps.abi.outputs.target_dir }}/lib" -name 'libshairplay.so*' -print
+
       - name: Create signing keystore
         env:
           SIGNING_KEY_B64: ${{ secrets.BLOCKBUSTER_KEYSTORE_B64 }}
@@ -913,7 +940,17 @@ jobs:
 
           # --- PHASE 2: Run make apk (bundle + shared + libs + python + java + gradle) ---
           cd "$KODI_SRC"
-          make -C "$BUILD_DIR" apk 2>&1 | tee ~/apk-package.log
+          # Bundle via CMake, then invoke packaging with the configured depends
+          # include instead of relying on possibly empty CMake arguments.
+          make -C "$BUILD_DIR" bundle 2>&1 | tee ~/apk-package.log
+          # CMake may regenerate its stub while building; restore our include.
+          STUB="$BUILD_DIR/tools/depends/Makefile.include"
+          if ! grep -Fq "include $KODI_SRC/tools/depends/Makefile.include" "$STUB"; then
+            cp "$STUB" "$STUB.cmake-original"
+            { printf 'include %s\n' "$KODI_SRC/tools/depends/Makefile.include"; cat "$STUB.cmake-original"; } > "$STUB"
+          fi
+          test -f "$PREFIX/lib/libshairplay.so" || { echo "Missing $PREFIX/lib/libshairplay.so after bundle"; exit 1; }
+          make -C "$PACKAGING_DIR" -j1 CMAKE_SOURCE_DIR="$KODI_SRC" PREFIX="$PREFIX" DEPENDS_PATH="$PREFIX" apk 2>&1 | tee -a ~/apk-package.log
 
           # --- PHASE 3: Force-inject into packaging assets and RE-RUN gradle ---
           # make apk already ran gradle, but the assets may not have included our
@@ -1015,7 +1052,7 @@ jobs:
               cd "$PACKAGING_DIR"
               # Use Kodi's packaging Makefile to restore its signing environment.
               # The package target does not run apk-clean/sharedapk, so injected assets remain.
-              make -C "$PACKAGING_DIR" package 2>&1 | tee -a ~/apk-package.log
+              make -C "$PACKAGING_DIR" -j1 CMAKE_SOURCE_DIR="$KODI_SRC" PREFIX="$PREFIX" DEPENDS_PATH="$PREFIX" package 2>&1 | tee -a ~/apk-package.log
             fi
           else
             echo "⚠️ Packaging assets dir not found at $ASSETS_DIR"
