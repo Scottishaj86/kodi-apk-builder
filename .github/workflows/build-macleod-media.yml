@@ -98,7 +98,9 @@ jobs:
           set -euo pipefail
           test -n "$SIGNING_KEY_B64" || { echo 'Missing MACLEOD_KEYSTORE_B64 repository secret'; exit 1; }
           if [ ! -s MacLeod-Media-Artwork.zip ]; then
-            python3 - <<'PYART'
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-pil
+            /usr/bin/python3 - <<'PYART'
           import zipfile, os, io
           from pathlib import Path
           from PIL import Image
@@ -120,7 +122,7 @@ jobs:
 
       - name: Workflow revision marker
         run: |
-          echo "WORKFLOW_REV=macleodmedia-packaging-v1"
+          echo "WORKFLOW_REV=macleodmedia-packaging-v3"
 
       - name: Diagnostic preflight
         if: github.event.inputs.debug_mode == 'true'
