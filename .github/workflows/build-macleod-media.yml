@@ -68,6 +68,29 @@ jobs:
       - name: Checkout config repo
         uses: actions/checkout@v5
 
+      - name: Retrieve verified MacLeod payload from saved draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSET_ID=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == true and .name == "MacLeod Media 21.3 Payload") | .assets[] | select(.name == "MacLeod-Media-21.3-payload.zip") | .id')
+          [[ "$ASSET_ID" =~ ^[0-9]+$ ]] || { echo 'Expected exactly one matching draft asset'; exit 1; }
+          ZIP="$RUNNER_TEMP/macleod-payload.zip"
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" -H 'Accept: application/octet-stream' > "$ZIP"
+          echo "efc173c2da3cf816f0238ea704b015fa40f5e34c6151110a33360a57c78602bb  $ZIP" | sha256sum -c -
+          STAGE="$RUNNER_TEMP/macleod-payload"
+          mkdir -p "$STAGE"
+          unzip -q "$ZIP" -d "$STAGE"
+          test -s "$STAGE/addons/skin.macleod.media/addon.xml"
+          test -s "$STAGE/userdata/guisettings.xml"
+          CONFIG="$GITHUB_WORKSPACE/kodi-config-macleod"
+          mkdir -p "$CONFIG"
+          rm -rf "$CONFIG/addons"
+          cp -a "$STAGE/addons" "$CONFIG/addons"
+          cp "$STAGE/userdata/guisettings.xml" "$CONFIG/guisettings.xml"
+          mkdir -p "$CONFIG/addon_data/skin.macleod.media"
+          cp "$STAGE/userdata/addon_data/skin.macleod.media/settings.xml" "$CONFIG/addon_data/skin.macleod.media/settings.xml"
+
       - name: Check required build inputs
         env:
           SIGNING_KEY_B64: ${{ secrets.MACLEOD_KEYSTORE_B64 }}
@@ -972,6 +995,8 @@ jobs:
               echo "✅ Injected sources.xml into packaging assets"
               NEEDS_REPACK=true
             fi
+            mkdir -p "$ASSETS_DIR/userdata/addon_data/skin.macleod.media"
+            cp "$GITHUB_WORKSPACE/kodi-config-macleod/addon_data/skin.macleod.media/settings.xml" "$ASSETS_DIR/userdata/addon_data/skin.macleod.media/settings.xml"
             if [ -f "$GUI_SRC" ]; then
               cp -f "$GUI_SRC" "$ASSETS_DIR/userdata/guisettings.xml"
               echo "✅ Injected custom guisettings.xml into packaging assets"
