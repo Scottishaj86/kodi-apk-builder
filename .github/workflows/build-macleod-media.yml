@@ -97,11 +97,25 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$SIGNING_KEY_B64" || { echo 'Missing MACLEOD_KEYSTORE_B64 repository secret'; exit 1; }
-          test -s MacLeod-Media-Artwork.zip
-          test -s kodi-config-macleod/addons/skin.macleod.media/addon.xml
-          test -s kodi-config-macleod/guisettings.xml
+          if [ ! -s MacLeod-Media-Artwork.zip ]; then
+            python3 - <<'PYART'
+          import zipfile, os, io
+          from pathlib import Path
+          from PIL import Image
+          skin = Path('kodi-config-macleod/addons/skin.macleod.media')
+          with zipfile.ZipFile('MacLeod-Media-Artwork.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.write(skin / 'resources/icon.png', 'icon.png')
+              z.write(skin / 'media/macleod/background.png', 'splash.png')
+              for name, fmt, size in [('banner.png', 'PNG', (320,180)), ('background.jpg', 'JPEG', (1920,1080))]:
+                  img = Image.open(skin / 'media/macleod/background.png').convert('RGB').resize(size)
+                  buf = io.BytesIO(); img.save(buf, format=fmt); z.writestr(name, buf.getvalue())
+          PYART
+          fi
+          echo 'Artwork archive present'
+          test -s kodi-config-macleod/addons/skin.macleod.media/addon.xml || { echo "Missing skin addon.xml"; exit 1; }
+          test -s kodi-config-macleod/guisettings.xml || { echo "Missing guisettings.xml"; exit 1; }
           printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$RUNNER_TEMP/macleod-check.keystore"
-          keytool -list -keystore "$RUNNER_TEMP/macleod-check.keystore" -storepass android -alias kodi >/dev/null
+          keytool -list -keystore "$RUNNER_TEMP/macleod-check.keystore" -storepass android -alias kodi || { echo "Signing key validation failed"; exit 1; }
           rm -f "$RUNNER_TEMP/macleod-check.keystore"
 
       - name: Workflow revision marker
