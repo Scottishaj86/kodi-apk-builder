@@ -80,7 +80,9 @@ jobs:
           echo "efc173c2da3cf816f0238ea704b015fa40f5e34c6151110a33360a57c78602bb  $ZIP" | sha256sum -c -
           STAGE="$RUNNER_TEMP/macleod-payload"
           mkdir -p "$STAGE"
-          unzip -q "$ZIP" -d "$STAGE"
+                    unzip -q "$ZIP" -d "$STAGE"
+          find "$STAGE/addons/script.module.future/lib/future/backports/test" -type f -name "*.pem" -delete
+
           test -s "$STAGE/addons/skin.macleod.media/addon.xml"
           test -s "$STAGE/userdata/guisettings.xml"
           CONFIG="$GITHUB_WORKSPACE/kodi-config-macleod"
